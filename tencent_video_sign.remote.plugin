@@ -28,6 +28,7 @@ cron ${cron} then script("https://raw.githubusercontent.com/19937183/loon/main/t
 generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${cookie}, ${authUrl}, ${dry}, ${claimWatch}, ${notify}, ${delay}}) with tag="立即签到一次", img_url="play.rectangle", timeout=300
 generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=on") with tag="获取凭证（打开30分钟）", img_url="arrow.down.circle", timeout=30
 generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=show") with tag="查看凭证", img_url="eye", timeout=30
+generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=copy") with tag="复制Cookie到剪贴板", img_url="doc.on.clipboard", timeout=30
 generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=off") with tag="关闭获取凭证", img_url="xmark.circle", timeout=30
 
 [MitM]
