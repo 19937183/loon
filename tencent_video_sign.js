@@ -199,6 +199,35 @@ function showCred(cfg) {
   return $done();
 }
 
+/**
+ * 「复制 Cookie」：把完整 Cookie 放进剪贴板，方便手动填进插件输入框。
+ *
+ * 为什么需要这个按钮：Loon 的插件 [Argument] 是只读配置，脚本只有读权限，
+ * 没有任何 API 能把值写回输入框 —— 这是 Loon 的设计，改不了。
+ * 所以只能退一步：把值放到剪贴板，你手动粘贴一次。
+ */
+function copyCred(cfg) {
+  const st = loadStore();
+  const cookie = String(st.cookie || '');
+  if (!cookie) {
+    notify(cfg, '腾讯视频：没有可复制的 Cookie',
+      '尚未保存任何 Cookie。\n请先点「获取凭证（打开30分钟）」，再进 App 打开 VIP 会员中心。');
+    return $done({});
+  }
+  const jar = parseCookie(cookie);
+  const brief = '已复制到剪贴板（' + Object.keys(jar).length + ' 个字段，' + cookie.length + ' 字符）。\n' +
+    '要填到插件里就长按输入框粘贴。\n登录态：' + (looksLoggedIn(jar) ? '正常' : '缺失');
+  log('复制 Cookie：' + cookie.length + ' 字符');
+  try {
+    $notification.post('腾讯视频：Cookie 已复制', '腾讯视频', brief, { clipboard: cookie });
+  } catch (e) {
+    // 老版本 Loon 不支持 clipboard，退回把完整内容写进通知
+    notify(cfg, '腾讯视频：Cookie（手动复制）', cookie);
+    return $done({});
+  }
+  return $done({});
+}
+
 function notify(cfg, title, body) {
   const v = cfg.notify;
   // 注意：这里不能把变量命名为 on，会遮蔽全局的 on() 判断函数
@@ -609,6 +638,7 @@ async function run() {
   // generic 入口靠 $argument 里的 action 区分动作
   const action = String(cfg.action || '').toLowerCase();
   if (action === 'show' || action === 'cred') return showCred(cfg);
+  if (action === 'copy') return copyCred(cfg);
   if (action === 'on' || action === 'capture') return setCapture(true, cfg);
   if (action === 'off') return setCapture(false, cfg);
 
