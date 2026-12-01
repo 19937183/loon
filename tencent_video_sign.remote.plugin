@@ -1,36 +1,23 @@
-#!name = 腾讯视频 会员签到
-#!desc = 腾讯视频会员每日自动签到领 V力值 + 领取「观看」任务奖励。抓 Cookie：打开「获取凭证」开关，进 App 打开 VIP 会员中心，抓完关掉；也可点「获取凭证（打开30分钟）」用临时窗口。点「查看凭证」核对。
+#!name = 腾讯视频 签到
+#!desc = 腾讯视频会员每日自动签到。打开 App 会员中心自动抓 Cookie，Cookie 会随服务端轮换自动更新，长期有效。
 #!author = DeepSeek
 #!homepage = https://v.video.qq.com
 #!loon_version = 3.5.1(983)
-#!date = 2026-11-30
-#!tag = 签到,工具
+#!date = 2026-12-01
+#!tag = 签到
 #!type = normal
 
 [Argument]
-capture = switch,false,type=boolean,tag=获取凭证,desc=打开后进 App 才会抓取/更新 Cookie。抓完请关掉，否则每次进 App 都会覆盖
-cookie = input,type=string,tag=Cookie,desc=一般不用填，抓凭证时自动保存到底层存储
-authUrl = input,type=string,tag=刷新地址,desc=一般不用填，抓凭证时自动保存，用于 Cookie 过期续期
-dry = switch,false,type=boolean,tag=仅查询,desc=开启后只查状态，不签到、不领奖励
-claimWatch = switch,true,type=boolean,tag=领观看奖励,desc=顺带领取「观看」任务的 V力值
-notify = switch,true,type=boolean,tag=通知,desc=关闭后不推送系统通知
-delay = input,"0",type=number,tag=随机延迟,desc=启动前随机等待 0~N 秒，错开整点更安全
-cron = input,"40 8 * * *",type=string,tag=定时,desc=Loon 五段或六段 cron，默认每天 08:40
+notify = switch,true,type=boolean,tag=通知,desc=关闭后不推送
+cron = input,"40 8 * * *",type=string,tag=定时,desc=每天签到时间
 
 [Script]
-# 抓取规则必须把 ${capture} 传进来，否则插件的「获取凭证」开关到不了脚本，开关等于空转
-request if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${capture}}) with tag="抓取腾讯视频凭证"
-request if ${url} ~= /^https:\/\/access\.video\.qq\.com\/user\/auth_refresh/ then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${capture}}) with tag="抓取刷新地址"
-# 响应侧：服务端会在响应头 Set-Cookie 里轮换 vqq_vusession，不收就会一直用旧会话
-response if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// && ${response.status} == 200 then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${capture}}) with tag="抓取轮换Cookie"
-response if ${url} ~= /^https:\/\/access\.video\.qq\.com\/user\/auth_refresh/ && ${response.status} == 200 then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${capture}}) with tag="抓取刷新响应"
-cron ${cron} then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${cookie}, ${authUrl}, ${dry}, ${claimWatch}, ${notify}, ${delay}}) with tag="腾讯视频签到", timeout=300
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${cookie}, ${authUrl}, ${dry}, ${claimWatch}, ${notify}, ${delay}}) with tag="立即签到一次", img_url="play.rectangle", timeout=300
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=on") with tag="获取凭证（打开30分钟）", img_url="arrow.down.circle", timeout=30
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=show") with tag="查看凭证", img_url="eye", timeout=30
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=copy") with tag="复制Cookie到剪贴板", img_url="doc.on.clipboard", timeout=30
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=diag") with tag="诊断", img_url="stethoscope", timeout=60
-generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", "action=off") with tag="关闭获取凭证", img_url="xmark.circle", timeout=30
+request if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js") with tag="抓取Cookie"
+request if ${url} ~= /^https:\/\/access\.video\.qq\.com\// then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js") with tag="抓取刷新地址"
+response if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js") with tag="更新Cookie"
+response if ${url} ~= /^https:\/\/access\.video\.qq\.com\// then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js") with tag="更新刷新地址"
+cron ${cron} then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${notify}}) with tag="腾讯视频签到", timeout=300
+generic then script("https://raw.githubusercontent.com/19937183/loon/main/tencent_video_sign.js", {${notify}}) with tag="立即签到一次", img_url="play.rectangle", timeout=300
 
 [MitM]
 hostname = vip.video.qq.com, access.video.qq.com, film.video.qq.com
