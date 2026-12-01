@@ -1,25 +1,17 @@
 #!name = 腾讯视频 签到
-#!desc = 腾讯视频会员每日自动签到。打开 App 会员中心自动抓 Cookie，Cookie 随服务端轮换自动更新，长期有效。
+#!desc = 腾讯视频会员每日自动签到。打开 App 会员中心自动抓 Cookie。
 #!author = DeepSeek
 #!homepage = https://v.video.qq.com
-#!loon_version = 3.5.1(983)
 #!date = 2026-12-01
 #!tag = 签到
 #!type = normal
 
-[Argument]
-notify = switch,true,type=boolean,tag=通知,desc=关闭后不推送
-cron = input,"40 8 * * *",type=string,tag=定时,desc=每天签到时间
-
 [Script]
-request if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// then script("tencent_video_sign.js") with tag="抓取Cookie"
-request if ${url} ~= /^https:\/\/access\.video\.qq\.com\// then script("tencent_video_sign.js") with tag="抓取刷新地址"
-request if ${url} ~= /^https:\/\/film\.video\.qq\.com\// then script("tencent_video_sign.js") with tag="抓取Cookie-film"
-response if ${url} ~= /^https:\/\/vip\.video\.qq\.com\// then script("tencent_video_sign.js") with tag="更新Cookie"
-response if ${url} ~= /^https:\/\/access\.video\.qq\.com\// then script("tencent_video_sign.js") with tag="更新刷新地址"
-cron ${cron} then script("tencent_video_sign.js", {${notify}}) with tag="腾讯视频签到", timeout=300
-generic then script("tencent_video_sign.js", {${notify}}) with tag="立即签到一次", img_url="play.rectangle", timeout=300
-generic then script("tencent_video_sign.js", "action=show") with tag="查看Cookie", img_url="eye", timeout=30
+http-request ^https?://[^/]*video\.qq\.com/ script-path=tencent_video_sign.js, tag=抓取Cookie, enable=true
+http-response ^https?://[^/]*video\.qq\.com/ script-path=tencent_video_sign.js, tag=更新Cookie, enable=true
+cron "40 8 * * *" script-path=tencent_video_sign.js, tag=腾讯视频签到, timeout=300, enable=true
+generic script-path=tencent_video_sign.js, tag=立即签到一次, img-url=play.rectangle, timeout=300
+generic script-path=tencent_video_sign.js, argument="action=show", tag=检查状态, img-url=eye, timeout=60
 
-[MitM]
-hostname = vip.video.qq.com, access.video.qq.com, film.video.qq.com
+[MITM]
+hostname = *.video.qq.com, video.qq.com
