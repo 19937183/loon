@@ -1,9 +1,7 @@
 /**
  * 腾讯视频会员签到 — Loon 脚本
  *
- * 抓 Cookie：打开 App 会员中心时自动抓取（无需任何开关）
- * 自动签到：每天定时签到 + 领观看奖励
- * Cookie 长期有效：每次响应都把服务端轮换的新 Cookie 存下来
+ * 抓 Cookie / 自动签到 / Cookie 自动续期
  */
 
 const KEY = 'tencent_video_sign';
@@ -114,7 +112,6 @@ function hget(h, name) {
   return '';
 }
 
-// 把 Set-Cookie 并进 jar。服务端每次都会轮换 vqq_vusession，收下才不会隔天失效
 function absorb(headers, jar) {
   const raw = hget(headers, 'set-cookie');
   if (!raw) return jar;
@@ -152,7 +149,6 @@ function request(opts) {
         return reject(new Error(msg));
       }
       const headers = (resp && resp.headers) || {};
-      // 每次响应都把轮换出来的 Cookie 落盘，保证下次用最新的
       if (opts.jar) {
         const before = cookieStr(opts.jar);
         absorb(headers, opts.jar);
@@ -195,39 +191,37 @@ function parseRpc(res) {
 function capture(req, resp) {
   try {
     const url = String((req && req.url) || '');
-    // 任何 *.video.qq.com 的请求都可能带登录 Cookie
-    if (!/^https?:\/\/([a-z0-9\-]+\.)*video\.qq\.com\//i.test(url)) {
+
+    // 记录脚本被调用的次数和最后命中的 URL —— 用于判断脚本到底有没有在跑
+    const st0 = load();
+    save({
+      hits: (Number(st0.hits) || 0) + 1,
+      lastUrl: url.slice(0, 160),
+      lastAt: Date.now()
+    });
+
+    if (!/^https?:\/\/[^/]*video\.qq\.com\//i.test(url)) {
       return $done({});
     }
 
-    // Cookie 可能出现在这些位置，逐个尝试
+    // 从请求头里找 Cookie（名字大小写不定）
     let cookie = '';
     const h = (req && req.headers) || {};
-    ['cookie', 'Cookie', 'COOKIE'].forEach(function (k) {
-      if (!cookie && h[k]) cookie = String(h[k]);
-    });
-    if (!cookie) cookie = hget(h, 'cookie');
-    if (!cookie && req && req.headers) {
-      // 最后兜底：遍历所有头找名字里带 cookie 的
-      try {
-        for (const k in req.headers) {
-          if (/cookie/i.test(k) && req.headers[k]) { cookie = String(req.headers[k]); break; }
-        }
-      } catch (e) { }
-    }
+    try {
+      for (const k in h) {
+        if (/^cookie$/i.test(k) && h[k]) { cookie = String(h[k]); break; }
+      }
+    } catch (e) { }
 
-    // 响应侧：服务端会轮换会话，这里拿到的是最新值
+    // 响应侧：服务端轮换会话
     let rotated = {};
     if (resp) rotated = absorb(resp.headers || {}, {});
 
     const cookieOk = cookie && cookie.indexOf('=') > 0;
     const rotOk = Object.keys(rotated).length > 0;
-
-    // 刷新地址：带 vappid/vsecret，用于会话过期时续期
     const authUrl = /access\.video\.qq\.com\/user\/auth_refresh/.test(url) ? url : '';
 
     if (!cookieOk && !rotOk && !authUrl) {
-      log('跳过（无 Cookie 也无刷新地址）: ' + url.slice(0, 70));
       return $done({});
     }
 
@@ -248,10 +242,6 @@ function capture(req, resp) {
     log('抓取' + (changed ? '更新' : '命中') + '：' + n + ' 个字段' +
       (merged.authUrl ? '，含刷新地址' : '') +
       (isLogin(parseCookie(merged.cookie || '')) ? '，登录态正常' : '，登录态缺失'));
-
-    if (changed && !isLogin(parseCookie(merged.cookie || ''))) {
-      log('注意：抓到的 Cookie 不含 vqq_access_token / vqq_vusession');
-    }
   } catch (e) {
     log('抓取异常: ' + ((e && e.message) || e));
   }
@@ -268,8 +258,6 @@ async function claimWatch(jar) {
   return parseRpc(await request({ url: RPC + '/ProvideAward?rpc_data=%7B%22task_id%22%3A1%7D', jar: jar }));
 }
 
-// 会话过期时用 refresh_token 续期。
-// 只带固定的 vappid/vsecret/type —— 抓包地址里的 g_vstk/g_actk 是一次性的，带上必然失败
 async function refresh(cfg, jar) {
   const authUrl = cfg.authUrl;
   if (!authUrl) return false;
@@ -335,41 +323,48 @@ async function run() {
   return $done();
 }
 
-/* ==================== 查看 Cookie ==================== */
+/* ==================== 状态检查 ==================== */
 
-function showCookie(cfg) {
+function showStatus(cfg) {
   const st = load();
   const jar = parseCookie(st.cookie || '');
   const keys = Object.keys(jar);
   const lines = [];
-  if (!keys.length) {
-    lines.push('还没有 Cookie。');
-    lines.push('打开腾讯视频 App → 我的 → VIP 会员中心 一次即可。');
+
+  lines.push('脚本运行次数：' + (Number(st.hits) || 0));
+  if (st.lastAt) {
+    lines.push('最后运行：' + new Date(Number(st.lastAt)).toLocaleString());
+    lines.push('最后 URL：' + String(st.lastUrl || '').slice(0, 80));
   } else {
-    lines.push('字段数：' + keys.length);
-    lines.push('登录态：' + (isLogin(jar) ? '正常' : '缺失'));
-    keys.forEach(function (k) {
-      const v = jar[k];
-      const isSecret = /token|session|vuserid|openid/i.test(k);
-      lines.push('  ' + k + ' = ' +
-        (isSecret ? (String(v).slice(0, 6) + '…（' + String(v).length + '字符）') : v));
-    });
-    lines.push('刷新地址：' + (st.authUrl ? '已保存' : '无'));
-    lines.push('更新时间：' + new Date(Number(st.updatedAt) || Date.now()).toLocaleString());
+    lines.push('脚本从未被调用 → 检查插件是否启用、MitM 是否开启');
   }
-  post('腾讯视频：Cookie', lines.join('\n'));
+
+  lines.push('');
+  if (!keys.length) {
+    lines.push('Cookie：无');
+  } else {
+    lines.push('Cookie：' + keys.length + ' 个字段，登录态' + (isLogin(jar) ? '正常' : '缺失'));
+    keys.forEach(function (k) {
+      const v = String(jar[k]);
+      const secret = /token|session|vuserid|openid/i.test(k);
+      lines.push('  ' + k + ' = ' + (secret ? v.slice(0, 6) + '…(' + v.length + ')' : v));
+    });
+    lines.push('刷新地址：' + (st.authUrl ? '有' : '无'));
+  }
+
+  post('腾讯视频：状态', lines.join('\n'));
   return $done();
 }
 
 /* ==================== 入口 ==================== */
 
 (function main() {
-  let isHttpScript = false;
+  let isHttp = false;
   try {
-    isHttpScript = (typeof $request !== 'undefined' && $request && $request.url);
+    isHttp = !!(typeof $request !== 'undefined' && $request && $request.url);
   } catch (e) { }
 
-  if (isHttpScript) {
+  if (isHttp) {
     let resp = null;
     try {
       resp = (typeof $response !== 'undefined' && $response) ? $response : null;
@@ -377,10 +372,9 @@ function showCookie(cfg) {
     return capture($request, resp);
   }
 
-  // generic 按钮：查看 Cookie
   try {
     const a = readArg();
-    if (a.action === 'show') return showCookie(getCfg());
+    if (a.action === 'show') return showStatus(getCfg());
   } catch (e) { }
 
   Promise.resolve()
