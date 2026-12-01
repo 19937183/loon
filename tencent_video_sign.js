@@ -1,7 +1,9 @@
 /**
  * 腾讯视频会员签到 — Loon 脚本
  *
- * 抓 Cookie / 自动签到 / Cookie 自动续期
+ * Cookie 两种来源（优先级从高到低）：
+ *   1. 插件设置里手动填的 Cookie（最可靠，推荐）
+ *   2. 自动抓取（App 有证书校验时可能抓不到）
  */
 
 const KEY = 'tencent_video_sign';
@@ -11,7 +13,7 @@ const UA = 'Mozilla/5.0 (Linux; Android 11; M2104K10AC Build/RP1A.200720.011; wv
   'MQQBrowser/6.2 TBS/046237 Mobile Safari/537.36 QQLiveBrowser/8.7.85.27058';
 const REFERER = 'https://film.video.qq.com/x/vip-center/?entry=common&hidetitlebar=1&isDarkMode=0';
 
-/* ==================== 存储 ==================== */
+/* ==================== 基础 ==================== */
 
 function log(s) {
   try { console.log('[腾讯签到] ' + s); } catch (e) { }
@@ -40,8 +42,6 @@ function save(patch) {
   return m;
 }
 
-/* ==================== 参数 ==================== */
-
 function readArg() {
   let a = null;
   try { a = (typeof $argument === 'undefined' ? null : $argument); } catch (e) { }
@@ -62,11 +62,17 @@ function readArg() {
 function getCfg() {
   const a = readArg();
   const st = load();
+
+  // 手动填的 Cookie 优先
+  let cookie = String(a.cookie || '').trim();
+  if (!cookie) cookie = String(st.cookie || '');
+
   let notify = true;
   if (a.notify === false) notify = false;
   else if (typeof a.notify === 'string' && /^(0|false|off)$/i.test(a.notify)) notify = false;
+
   return {
-    cookie: String(a.cookie || st.cookie || ''),
+    cookie: cookie,
     authUrl: String(a.authUrl || st.authUrl || ''),
     notify: notify
   };
@@ -80,7 +86,7 @@ function post(title, body) {
   } catch (e) { }
 }
 
-/* ==================== Cookie 工具 ==================== */
+/* ==================== Cookie ==================== */
 
 function parseCookie(s) {
   const j = {};
@@ -115,8 +121,7 @@ function hget(h, name) {
 function absorb(headers, jar) {
   const raw = hget(headers, 'set-cookie');
   if (!raw) return jar;
-  const list = String(raw).split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
-  list.forEach(function (item) {
+  String(raw).split(/,(?=\s*[A-Za-z0-9_\-]+=)/).forEach(function (item) {
     const m = /^\s*([A-Za-z0-9_\-]+)=([^;]*)/.exec(item);
     if (m && m[1] && m[2] !== '') jar[m[1]] = m[2];
   });
@@ -149,6 +154,7 @@ function request(opts) {
         return reject(new Error(msg));
       }
       const headers = (resp && resp.headers) || {};
+      // 每次响应都把轮换出来的 Cookie 存下，保证下次用最新的
       if (opts.jar) {
         const before = cookieStr(opts.jar);
         absorb(headers, opts.jar);
@@ -186,13 +192,11 @@ function parseRpc(res) {
   };
 }
 
-/* ==================== 抓 Cookie ==================== */
+/* ==================== 抓 Cookie（辅助） ==================== */
 
 function capture(req, resp) {
   try {
     const url = String((req && req.url) || '');
-
-    // 记录脚本被调用的次数和最后命中的 URL —— 用于判断脚本到底有没有在跑
     const st0 = load();
     save({
       hits: (Number(st0.hits) || 0) + 1,
@@ -200,11 +204,8 @@ function capture(req, resp) {
       lastAt: Date.now()
     });
 
-    if (!/^https?:\/\/[^/]*video\.qq\.com\//i.test(url)) {
-      return $done({});
-    }
+    if (!/^https?:\/\/[^/]*video\.qq\.com\//i.test(url)) return $done({});
 
-    // 从请求头里找 Cookie（名字大小写不定）
     let cookie = '';
     const h = (req && req.headers) || {};
     try {
@@ -213,7 +214,6 @@ function capture(req, resp) {
       }
     } catch (e) { }
 
-    // 响应侧：服务端轮换会话
     let rotated = {};
     if (resp) rotated = absorb(resp.headers || {}, {});
 
@@ -221,27 +221,27 @@ function capture(req, resp) {
     const rotOk = Object.keys(rotated).length > 0;
     const authUrl = /access\.video\.qq\.com\/user\/auth_refresh/.test(url) ? url : '';
 
-    if (!cookieOk && !rotOk && !authUrl) {
-      return $done({});
-    }
+    if (!cookieOk && !rotOk && !authUrl) return $done({});
+
+    // 已经手动填了 Cookie 就不要被自动抓的覆盖
+    const cfg = getCfg();
+    const manual = String(readArg().cookie || '').trim();
 
     const prev = load();
     const patch = {};
-    let next = String(prev.cookie || '');
-
-    if (cookieOk) next = cookieStr(Object.assign(parseCookie(next), parseCookie(cookie)));
-    if (rotOk) next = cookieStr(Object.assign(parseCookie(next), rotated));
-    if (next) patch.cookie = next;
     if (authUrl) patch.authUrl = authUrl;
 
-    const merged = save(patch);
-    const changed = (patch.cookie && patch.cookie !== prev.cookie) ||
-      (authUrl && authUrl !== prev.authUrl);
-    const n = Object.keys(parseCookie(merged.cookie || '')).length;
+    if (!manual) {
+      let next = String(prev.cookie || '');
+      if (cookieOk) next = cookieStr(Object.assign(parseCookie(next), parseCookie(cookie)));
+      if (rotOk) next = cookieStr(Object.assign(parseCookie(next), rotated));
+      if (next) patch.cookie = next;
+    }
 
-    log('抓取' + (changed ? '更新' : '命中') + '：' + n + ' 个字段' +
+    const merged = save(patch);
+    log('抓取：' + Object.keys(parseCookie(merged.cookie || '')).length + ' 字段' +
       (merged.authUrl ? '，含刷新地址' : '') +
-      (isLogin(parseCookie(merged.cookie || '')) ? '，登录态正常' : '，登录态缺失'));
+      (manual ? '（已用手动 Cookie，跳过覆盖）' : ''));
   } catch (e) {
     log('抓取异常: ' + ((e && e.message) || e));
   }
@@ -279,12 +279,10 @@ async function refresh(cfg, jar) {
   try {
     await request({ url: url, jar: jar, headers: { referer: 'https://v.qq.com' } });
   } catch (e) {
-    log('续期请求失败: ' + e.message);
     return false;
   }
   const ok = cookieStr(jar) !== before && !!jar['vqq_vusession'];
   if (ok) save({ cookie: cookieStr(jar) });
-  log('续期' + (ok ? '成功' : '未拿到新会话'));
   return ok;
 }
 
@@ -293,7 +291,7 @@ async function run() {
   const jar = parseCookie(cfg.cookie);
 
   if (!isLogin(jar)) {
-    post('腾讯视频签到失败', '还没有 Cookie。\n请打开腾讯视频 App → 我的 → VIP 会员中心 一次。');
+    post('腾讯视频签到失败', '没有 Cookie。\n请在插件设置里把 Cookie 填进去（点「检查状态」看怎么获取）。');
     return $done();
   }
 
@@ -303,8 +301,7 @@ async function run() {
   }
 
   if (!r.ok) {
-    post('腾讯视频签到失败', 'ret=' + r.ret + (r.msg ? ' ' + r.msg : '') +
-      '\n请打开腾讯视频 App → 我的 → VIP 会员中心 一次。');
+    post('腾讯视频签到失败', 'ret=' + r.ret + (r.msg ? ' ' + r.msg : '') + '\nCookie 可能已过期，请重新获取并填入插件。');
     return $done();
   }
 
@@ -323,33 +320,33 @@ async function run() {
   return $done();
 }
 
-/* ==================== 状态检查 ==================== */
+/* ==================== 检查状态 ==================== */
 
-function showStatus(cfg) {
+function showStatus() {
+  const a = readArg();
   const st = load();
-  const jar = parseCookie(st.cookie || '');
+  const manual = String(a.cookie || '').trim();
+  const jar = parseCookie(manual || st.cookie || '');
   const keys = Object.keys(jar);
   const lines = [];
 
   lines.push('脚本运行次数：' + (Number(st.hits) || 0));
-  if (st.lastAt) {
-    lines.push('最后运行：' + new Date(Number(st.lastAt)).toLocaleString());
-    lines.push('最后 URL：' + String(st.lastUrl || '').slice(0, 80));
-  } else {
-    lines.push('脚本从未被调用 → 检查插件是否启用、MitM 是否开启');
-  }
+  lines.push('插件里填了 Cookie：' + (manual ? '是（' + Object.keys(parseCookie(manual)).length + ' 字段）' : '否'));
 
-  lines.push('');
-  if (!keys.length) {
-    lines.push('Cookie：无');
-  } else {
-    lines.push('Cookie：' + keys.length + ' 个字段，登录态' + (isLogin(jar) ? '正常' : '缺失'));
-    keys.forEach(function (k) {
-      const v = String(jar[k]);
-      const secret = /token|session|vuserid|openid/i.test(k);
-      lines.push('  ' + k + ' = ' + (secret ? v.slice(0, 6) + '…(' + v.length + ')' : v));
+  if (keys.length) {
+    lines.push('当前可用 Cookie：' + keys.length + ' 字段，登录态' + (isLogin(jar) ? '正常' : '缺失'));
+    lines.push('关键字段：');
+    ['vqq_access_token', 'vqq_vusession', 'vqq_refresh_token', 'vqq_vuserid'].forEach(function (k) {
+      lines.push('  ' + (jar[k] ? '✓ ' : '✗ ') + k);
     });
-    lines.push('刷新地址：' + (st.authUrl ? '有' : '无'));
+  } else {
+    lines.push('当前可用 Cookie：无');
+    lines.push('');
+    lines.push('【怎么获取 Cookie】');
+    lines.push('电脑浏览器登录 v.qq.com → F12 →');
+    lines.push('Application → Cookies → https://vip.video.qq.com');
+    lines.push('把所有行拼成 name=value; 的形式');
+    lines.push('填到插件设置的 Cookie 里');
   }
 
   post('腾讯视频：状态', lines.join('\n'));
@@ -373,8 +370,7 @@ function showStatus(cfg) {
   }
 
   try {
-    const a = readArg();
-    if (a.action === 'show') return showStatus(getCfg());
+    if (readArg().action === 'show') return showStatus();
   } catch (e) { }
 
   Promise.resolve()
