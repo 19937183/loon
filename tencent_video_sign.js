@@ -228,6 +228,72 @@ function copyCred(cfg) {
   return $done({});
 }
 
+/**
+ * 「诊断」：签到失败时用来定位到底断在哪一步。
+ * 依次探测 Cookie 里的关键字段、签到接口、刷新接口，把每一步的真实返回报出来。
+ */
+async function diagnose(cfg) {
+  const st = loadStore();
+  const jar = parseCookie(st.cookie);
+  const lines = [];
+
+  const keys = Object.keys(jar);
+  lines.push('【Cookie】' + keys.length + ' 个字段');
+  const need = ['vqq_vusession', 'vqq_access_token', 'vqq_refresh_token',
+    'vqq_vuserid', 'vqq_openid', 'main_login'];
+  need.forEach(function (k) {
+    lines.push('  ' + (jar[k] ? '✓ ' : '✗ ') + k +
+      (jar[k] ? ' = ' + mask(jar[k]) : ' 缺失'));
+  });
+
+  const authUrl = cfg.authUrl || st.authUrl || '';
+  if (authUrl) {
+    const p = parseAuthParams(authUrl);
+    lines.push('【刷新地址】vappid=' + (p.vappid || '?') +
+      ' vsecret=' + (p.vsecret ? '有' : '无') +
+      ' type=' + (p.type || '?') +
+      ' g_vstk=' + (p.g_vstk ? '有(一次性)' : '无') +
+      ' g_actk=' + (p.g_actk ? '有(一次性)' : '无'));
+  } else {
+    lines.push('【刷新地址】未保存 → 无法自动续期');
+  }
+  lines.push('【写入时间】' + fmtTime(st.updatedAt));
+
+  // 实际打一次签到接口（用副本，避免它的 Set-Cookie 污染后面的刷新基准）
+  lines.push('');
+  lines.push('【签到接口】');
+  try {
+    const probeJar = Object.assign({}, jar);
+    const p = await checkIn(cfg, probeJar);
+    lines.push('  ok=' + p.ok + ' ret=' + p.ret + ' msg=' + (p.msg || '(空)'));
+    if (p.ok) {
+      const v = Number(p.data.check_in_score);
+      lines.push('  check_in_score=' + (isNaN(v) ? '?' : v) +
+        (v === 0 ? '（今天已签过）' : ''));
+    }
+  } catch (e) {
+    lines.push('  请求异常: ' + e.message);
+  }
+
+  // 实际打一次刷新接口
+  lines.push('');
+  lines.push('【刷新接口】');
+  if (!authUrl) {
+    lines.push('  跳过（没有刷新地址）');
+  } else {
+    const testJar = Object.assign({}, jar);
+    try {
+      const got = await refreshCookie(cfg, testJar);
+      lines.push(got ? '  刷新成功，新会话已保存' : '  刷新失败（详见 Loon 日志）');
+    } catch (e) {
+      lines.push('  刷新异常: ' + e.message);
+    }
+  }
+
+  notify(cfg, '腾讯视频签到：诊断结果', lines.join('\n'));
+  return $done();
+}
+
 function notify(cfg, title, body) {
   const v = cfg.notify;
   // 注意：这里不能把变量命名为 on，会遮蔽全局的 on() 判断函数
@@ -474,36 +540,113 @@ function parseRpc(res) {
 
 function isTokenExpired(p) {
   const msg = String(p.msg || '').toLowerCase();
-  return /token|authorize|登录|auth/.test(msg) && !p.ok;
+  return /token|authorize|登录|auth|expire|过期/.test(msg) && !p.ok;
 }
 
+/**
+ * 从存下来的 auth_refresh 地址里取出 vappid / vsecret / type。
+ * 这三个是固定参数，可以长期复用。
+ */
+function parseAuthParams(authUrl) {
+  const out = {};
+  String(authUrl || '').replace(/[?&]([^=&]+)=([^&]*)/g, function (_, k, v) {
+    out[decodeURIComponent(k)] = decodeURIComponent(v);
+    return _;
+  });
+  return out;
+}
+
+/**
+ * 重新拼一个刷新地址。
+ *
+ * 关键点：抓包里那条地址上的 g_vstk / g_actk 是**一次性令牌**，用过一次就失效，
+ * 所以存下来原样重放，隔天必然失败 —— 这是「第二天必挂」的主因。
+ * 真正能长期续期的是 Cookie 里的 vqq_refresh_token，配合固定的
+ * vappid / vsecret / type 就能换新会话，不需要 g_vstk / g_actk。
+ */
+function buildAuthUrl(authUrl, variant) {
+  const p = parseAuthParams(authUrl);
+  const parts = [];
+  if (p.vappid) parts.push('vappid=' + encodeURIComponent(p.vappid));
+  if (p.vsecret) parts.push('vsecret=' + encodeURIComponent(p.vsecret));
+  parts.push('type=' + encodeURIComponent(p.type || 'qq'));
+  parts.push('g_tk=' + (Date.now() % 2147483647));
+  if (variant === 'full') {
+    // 原样带上一遍（万一服务端还认）
+    if (p.g_vstk) parts.push('g_vstk=' + encodeURIComponent(p.g_vstk));
+    if (p.g_actk) parts.push('g_actk=' + encodeURIComponent(p.g_actk));
+  }
+  parts.push('_=' + Date.now());
+  return 'https://access.video.qq.com/user/auth_refresh?' + parts.join('&');
+}
+
+/**
+ * 刷新会话。多路尝试，任一成功即可：
+ *   ① 用 vqq_refresh_token 重新拼地址（不带一次性令牌）—— 长期有效的主路径
+ *   ② 原样重放存下来的地址（带 g_vstk/g_actk，偶尔仍有效）
+ * 每路都跟随重定向，把所有 Set-Cookie 都收下来。
+ */
 async function refreshCookie(cfg, jar) {
-  if (!cfg.authUrl) return null;
-  if (!/^https:\/\/access\.video\.qq\.com\//.test(String(cfg.authUrl))) {
+  const st = loadStore();
+  const authUrl = cfg.authUrl || st.authUrl || '';
+  if (!authUrl) {
+    log('没有刷新地址，无法续期');
+    return null;
+  }
+  if (!/^https:\/\/access\.video\.qq\.com\//.test(String(authUrl))) {
     log('刷新地址不在 access.video.qq.com 域内，已跳过');
     return null;
   }
-  const before = jar['vqq_vusession'] || '';
-  const res = await http({
-    url: cfg.authUrl,
-    headers: { cookie: cookieHeader(jar), referer: 'https://v.qq.com' },
-    noRedirect: true,
-    jar: jar // 让 http() 自动收 Set-Cookie 并落盘
-  });
-  absorbCookies(res.headers, jar);
-  const after = jar['vqq_vusession'] || '';
-  if (!after) {
-    log('会话刷新无返回，继续用旧 Cookie 尝试');
-    return null;
+  // 没有 refresh_token 就基本没法自动续期
+  const hasRefresh = !!jar['vqq_refresh_token'];
+  log('刷新会话：refresh_token=' + (hasRefresh ? '有' : '无') +
+    '，vuserid=' + (jar['vqq_vuserid'] ? '有' : '无'));
+
+  const candidates = [];
+  // ① 主路径：重新拼地址，不带一次性令牌
+  candidates.push({ name: 'refresh_token 重建', url: buildAuthUrl(authUrl, 'clean') });
+  // ② 兜底：原样重放
+  candidates.push({ name: '原地址重放', url: buildAuthUrl(authUrl, 'full') });
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    // 基准 = 这次请求实际发出去的那串 Cookie。
+    // 不能拿「存储里的值」当基准：http() 回调里会把 Set-Cookie 落盘，
+    // 前面的请求（比如签到）也可能已经刷新过一次，拿存储比会误判成"没变化"。
+    const sent = cookieHeader(jar);
+    let res;
+    try {
+      res = await http({
+        url: c.url,
+        headers: {
+          cookie: sent,
+          referer: 'https://v.qq.com',
+          // 这个接口会 302，跟随重定向才能拿到落在后续跳转上的 Set-Cookie
+          'auto-redirect': true
+        },
+        jar: jar
+      });
+    } catch (e) {
+      log(c.name + ' 请求失败: ' + e.message);
+      continue;
+    }
+    absorbCookies(res.headers, jar);
+    const now = cookieHeader(jar);
+    const changed = now !== sent;
+    const after = jar['vqq_vusession'] || '';
+    log(c.name + ' → HTTP ' + res.status +
+      '，Cookie 变化=' + (changed ? '有' : '无') +
+      '，vusession=' + (after ? '有' : '无'));
+    // 拿到 session 且这次响应确实换了新值，才算刷新成功
+    if (after && changed) {
+      saveStore({ cookie: now, cookieAt: Date.now() });
+      log('会话已刷新（' + c.name + '）');
+      return jar;
+    }
+    // 没换到就试下一条
   }
-  // 刷新没换到新 session 就当失败，别拿旧 Cookie 白跑一次签到
-  if (after === before) {
-    log('会话刷新未更新，可能是刷新地址已过期');
-    return null;
-  }
-  saveStore({ cookie: cookieHeader(jar), cookieAt: Date.now() });
-  log('会话已刷新（vqq_vusession 已更新）');
-  return jar;
+  log('两条刷新路径都没换到新会话');
+  return null;
 }
 
 async function checkIn(cfg, jar) {
@@ -582,13 +725,26 @@ async function run() {
       return null;
     });
     if (refreshed) p = await checkIn(cfg, jar);
+    else log('刷新没成功，用原 Cookie 再试一次');
   }
 
   if (!p.ok) {
-    const detail = '签到失败: ret=' + p.ret + (p.msg ? ' / ' + p.msg : '');
-    notify(cfg, '腾讯视频签到失败',
-      detail + '\nCookie 可能已失效：在 App 里打开一次 VIP 会员中心，' +
-      '并把插件里的「获取凭证」开关打开（抓完记得关）');
+    // 失败时把诊断信息一起报出来，省得你再点一次诊断
+    const st = loadStore();
+    const j2 = parseCookie(st.cookie);
+    const missing = [];
+    ['vqq_access_token', 'vqq_refresh_token', 'vqq_vuserid'].forEach(function (k) {
+      if (!j2[k]) missing.push(k);
+    });
+    const why = [];
+    why.push('签到失败: ret=' + p.ret + (p.msg ? ' / ' + p.msg : ''));
+    if (missing.length) why.push('Cookie 缺关键字段: ' + missing.join(', '));
+    if (!cfg.authUrl && !st.authUrl) why.push('没有刷新地址，无法自动续期');
+    if (!j2['vqq_refresh_token']) why.push('没有 refresh_token，隔天必失效');
+    why.push('');
+    why.push('点「诊断」可看每一步的真实返回。');
+    why.push('要恢复：打开「获取凭证」→ 进 App 打开 VIP 会员中心 → 回插件关掉');
+    notify(cfg, '腾讯视频签到失败', why.join('\n'));
     return $done();
   }
 
@@ -639,6 +795,7 @@ async function run() {
   const action = String(cfg.action || '').toLowerCase();
   if (action === 'show' || action === 'cred') return showCred(cfg);
   if (action === 'copy') return copyCred(cfg);
+  if (action === 'diag' || action === 'diagnose') return diagnose(cfg);
   if (action === 'on' || action === 'capture') return setCapture(true, cfg);
   if (action === 'off') return setCapture(false, cfg);
 
